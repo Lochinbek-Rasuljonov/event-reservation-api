@@ -157,15 +157,21 @@ async def reserve_seat(req: ReservationRequest, user: User = Depends(get_current
     return reservation
 
 
-async def own_hold(db: AsyncSession, reservation_id: int, user: User) -> Reservation:
-    reservation = await db.scalar(
-        select(Reservation)
-        .where(Reservation.id == reservation_id, Reservation.user_id == user.id)
-        .with_for_update()
+async def own_hold(db: AsyncSession, reservation_id: int, user: User) -> tuple[Reservation, Seat]:
+    """Lock the user's reservation and its seat.
+
+    The seat comes first, as in reserve_seat: two requests that lock the same rows
+    in opposite orders would deadlock.
+    """
+    mine = (Reservation.id == reservation_id, Reservation.user_id == user.id)
+    seat = await db.scalar(
+        select(Seat).join(Reservation, Reservation.seat_id == Seat.id).where(*mine).with_for_update(of=Seat)
     )
-    if reservation is None:
+    # Read after the wait for the seat, because the hold may be gone by then
+    reservation = await db.scalar(select(Reservation).where(*mine).with_for_update())
+    if seat is None or reservation is None:
         raise HTTPException(status_code=404, detail="Reservation not found")
-    return reservation
+    return reservation, seat
 
 
 @app.post(
@@ -174,14 +180,13 @@ async def own_hold(db: AsyncSession, reservation_id: int, user: User) -> Reserva
     dependencies=[Depends(limit_reservations)],
 )
 async def confirm_booking(reservation_id: int, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    reservation = await own_hold(db, reservation_id, user)
+    reservation, seat = await own_hold(db, reservation_id, user)
     if reservation.status != SeatStatus.RESERVED:
         raise HTTPException(status_code=400, detail="This reservation is not on hold")
     if reservation.expires_at < utcnow():
         raise HTTPException(status_code=400, detail="The hold has expired. Please reserve the seat again.")
 
     reservation.status = SeatStatus.BOOKED
-    seat = await db.get(Seat, reservation.seat_id, with_for_update=True)
     seat.status = SeatStatus.BOOKED
     await db.commit()
     await db.refresh(reservation)
@@ -190,10 +195,9 @@ async def confirm_booking(reservation_id: int, user: User = Depends(get_current_
 
 @app.delete("/reservations/{reservation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def cancel_hold(reservation_id: int, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
-    reservation = await own_hold(db, reservation_id, user)
+    reservation, seat = await own_hold(db, reservation_id, user)
     if reservation.status != SeatStatus.RESERVED:
         raise HTTPException(status_code=400, detail="Only a seat on hold can be released")
-    seat = await db.get(Seat, reservation.seat_id, with_for_update=True)
     seat.status = SeatStatus.AVAILABLE
     await db.delete(reservation)
     await db.commit()

@@ -7,6 +7,7 @@ A seat reservation API for events, built with FastAPI, async SQLAlchemy 2.0, Pos
 ## How it works
 
 - **No double booking.** Reserving a seat locks its row with `SELECT ... FOR UPDATE`. Concurrent requests for the same seat wait in line, and only the first one finds it available. A test sends 20 simultaneous requests for one seat and checks that exactly one succeeds.
+- **No deadlocks.** The API and the background worker always lock a seat before its reservation, so a buyer confirming a hold and a rival trying to take the seat never block each other. Tests replay both cases step by step.
 - **Holds that expire.** A reservation holds the seat for 10 minutes while the user checks out. Celery Beat runs a worker task every minute that frees expired holds. If someone asks for a seat whose hold has already run out, the API frees it on the spot instead of waiting for the worker.
 - **Rate limiting.** Reservation and confirmation requests are limited per client IP (10 per minute by default). The counter lives in Redis, so all API workers share it.
 - **Auth.** Users sign up and log in with JWT access tokens. Passwords are hashed with bcrypt. Only admins, listed in `ADMIN_EMAILS`, can create events.

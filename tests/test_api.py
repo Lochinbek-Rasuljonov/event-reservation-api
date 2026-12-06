@@ -1,10 +1,11 @@
 import asyncio
 
-from sqlalchemy import update
+import pytest
+from sqlalchemy import select, update
 
 from conftest import make_event, make_user
 from database import async_session
-from models import Reservation, utcnow
+from models import Reservation, Seat, utcnow
 from tasks import release_expired_reservations
 
 
@@ -98,6 +99,36 @@ async def test_expired_hold_frees_the_seat_without_the_worker(client):
 
     await expire_all_holds()
     assert (await client.post("/reservations", json={"seat_id": seat_id}, headers=bob)).status_code == 201
+
+
+@pytest.mark.parametrize("method, path, code", [("POST", "/confirm", 200), ("DELETE", "", 204)])
+async def test_finishing_a_hold_cannot_deadlock_with_a_rival(client, method, path, code):
+    """Every path locks the seat before its reservation. The opposite order would deadlock here."""
+    seat_id = (await make_event(client))["seats"][0]["id"]
+    alice = await make_user(client, "alice@example.com")
+    hold = (await client.post("/reservations", json={"seat_id": seat_id}, headers=alice)).json()
+
+    async with async_session() as rival:  # takes the same locks as POST /reservations, step by step
+        await rival.scalar(select(Seat).where(Seat.id == seat_id).with_for_update())
+        request = asyncio.create_task(client.request(method, f"/reservations/{hold['id']}{path}", headers=alice))
+        await asyncio.sleep(0.5)  # the request is now waiting for the seat
+        await rival.scalar(select(Reservation).where(Reservation.seat_id == seat_id).with_for_update())
+        await rival.rollback()
+
+    assert (await request).status_code == code
+
+
+async def test_worker_skips_a_seat_that_is_in_use(client):
+    seat_id = (await make_event(client))["seats"][0]["id"]
+    alice = await make_user(client, "alice@example.com")
+    await client.post("/reservations", json={"seat_id": seat_id}, headers=alice)
+    await expire_all_holds()
+
+    async with async_session() as rival, async_session() as worker:
+        await rival.scalar(select(Seat).where(Seat.id == seat_id).with_for_update())
+        assert await asyncio.wait_for(release_expired_reservations(worker), timeout=3) == 0
+        await rival.rollback()
+        assert await release_expired_reservations(worker) == 1
 
 
 async def test_rate_limit_per_ip(client, monkeypatch):
