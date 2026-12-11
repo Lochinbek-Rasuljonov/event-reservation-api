@@ -62,3 +62,7 @@ ratelimit.py   Per-IP rate limit in Redis
 tasks.py       Celery task that releases expired holds
 tests/         API tests, including the concurrency test
 ```
+
+## License
+
+MIT
